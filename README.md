@@ -4,10 +4,10 @@ Diagram Studio is a Python desktop editor for drawing node-and-arrow diagrams an
 
 ## Getting started
 
-Use **Python 3.9 or newer** with Tkinter. On Windows, open a terminal in the folder containing `tikz_editor.py` and run:
+Use **Python 3.9 or newer** with Tkinter. On Windows, open a terminal in the folder containing `tikz_editor_v1.7.py` and run:
 
 ```
-py tikz_editor.py
+py tikz_editor_v1.7.py
 ```
 
 The core editor uses the Python standard library. To preview LaTeX maths inside the editor, install the optional rendering packages:
