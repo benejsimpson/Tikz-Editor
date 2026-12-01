@@ -127,3 +127,36 @@ currently, text cannot be aligned within a node. When a triangle node is created
 - **Selection and styling**. `Ctrl+A` on the canvas **selects all elements**. Drag a blue corner handle to **resize a group** while keeping **fonts and stroke widths fixed**. `Right-click` empty page space in `Select` mode for **Paste** or **Add element**. `Right-click` a node for **Copy styling** or **Paste styling**; its label is preserved.
 - **Text**. Clicking a node selects its label text for replacement. Tabbing into a property selects the field contents. Type `\n` in plain-text mode for a line break. LaTeX previews now use a vertically padded image.
 - **Arrows**. Connect the endpoints, `right-click` the arrow and choose **Add elbow** for each bend, then drag the **elbow handles**. On a selected labelled arrow, drag the yellow handle to slide the label anchor along the path. Drag the text itself to offset it, or use Label position for above, below, left or right.
+
+# v1.7 → v1.8
+
+- Added immediate dragging and resizing with Node or Arrow active, a left tool rail, and a right properties inspector.
+- Added separate dark workspace and dark page preview controls.
+
+# v1.8 → v1.9
+
+- Added project-specific named node styles, linked editing and detachment.
+- Added a live transition matrix with state reordering, exact numeric row totals, unresolved labels, and cell-to-arrow selection.
+- Added configurable 1 mm and 5 mm nudge shortcuts and six node alignment commands.
+- Added five-second recovery snapshots for saved and untitled diagrams, with separate drafts for concurrent editor sessions.
+
+# v1.9 → v1.10
+
+- Added optional figure export with reference label, plain-text or LaTeX caption, placement and centring. Copy and save use the live preview.
+
+# v1.10 → v1.11
+
+- Added cross-project reuse of named node styles and an arrow style menu for selected and new arrows.
+- Added LaTeX transition matrix export. Copy the matrix or save it as a .tex file in the displayed state order.
+
+# v1.11 → v1.12
+
+- Restored toolbar menu and drawing tool operation.
+- Moved Text and the LaTeX maths checkbox to the top of the properties inspector. New nodes and arrows start in maths mode.
+- Grouped node properties under Shape and Design, and arrow properties under Connector, Label and Line. Direct connectors expose the curve setting.
+
+# v1.12 → v1.13
+
+- Fixed overlapping inspector sections. Expanding a section pushes the following controls down.
+- Pinned Apply properties to the bottom of the sidebar. The mouse wheel scrolls overflowing fields without a visible scrollbar.
+- Added shortcut hints to the drawing tools, Apply properties and supported dialog buttons. Hints use familiar key names such as Enter and Ctrl.
