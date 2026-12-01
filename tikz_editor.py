@@ -1,11 +1,16 @@
-"""A4 diagram editor. Run with: py tikz_editor.py"""
+"""A4 diagram editor. Run with: py tikz_editor_1.13.py"""
 from functools import lru_cache
+import colorsys
 import copy
 import json
 import os
 from tempfile import NamedTemporaryFile
 import math
 import re
+from contextlib import closing
+import time
+import sqlite3
+from fractions import Fraction
 import tkinter as tk
 from tkinter import font as tkfont
 from pathlib import Path
@@ -40,10 +45,19 @@ KEYS = {
     "Pan with left drag": ("Hold", "Alt"), "Zoom with wheel": ("Wheel", "Control"),
 }
 MODS = {"Control": 4, "Shift": 1, "Alt": 0x20008}
+NUDGES = {}
+for direction_name, vector in (("Left", (-1,0)), ("Right",(1,0)), ("Up",(0,-1)), ("Down",(0,1))):
+    for step in (1, 5):
+        action = f"Nudge {direction_name.lower()} {step} mm"
+        KEYS[action] = ("Canvas", ("Shift-" if step == 5 else "") + direction_name)
+        NUDGES[action] = tuple(step * component for component in vector)
+TOOLS = {"Select tool": "select", "Node tool": "node", "Arrow tool": "arrow"}
+for number, action in enumerate(TOOLS, 1):
+    KEYS[action] = ("Canvas", str(number))
 DEFAULT_KEYS = {name: binding for name, (_, binding) in KEYS.items()}
 
 def display_key(key):
-    return key.replace("Control", "Ctrl").replace("-", "+")
+    return key.replace("Return", "Enter").replace("Control", "Ctrl").replace("-", "+")
 
 def valid_keymap(mapping):
     if mapping.keys() != KEYS.keys():
@@ -317,7 +331,8 @@ def tikz(scene, page=PAGE):
             curved, pts = route_points(e,scene)
             path = (f"{coord(pts[0])} .. controls {coord(pts[1])} and {coord(pts[2])} .. {coord(pts[3])}"
                     if curved else " -- ".join(map(coord,pts)))
-            rows.append(r"\draw[->," + opts + "] " + path + ";")
+            tip = ARROW_STYLES.get(e.get("arrow_style"), ARROW_STYLES["Solid"])[2]
+            rows.append(r"\draw[" + tip + "," + opts + "] " + path + ";")
             pos,a,b = arrow_label(e,curved,pts)
             angle = label_angle(e,a,b)
         if e["label"]:
@@ -334,6 +349,136 @@ def tikz(scene, page=PAGE):
     return "\n".join(rows + [r"\end{tikzpicture}", ""])
 
 
+def figure_export(picture, name, caption, placement="htbp", centre=True, latex_caption=False):
+    """Wrap an exported picture and keep its preamble hints above the float."""
+    name = name.strip()
+    label = ""
+    if name:
+        key = name[4:] if name.startswith("fig:") else name
+        key = re.sub(r"\s+", "-", key.strip())
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", key):
+            raise ValueError("Use letters, numbers, spaces, hyphens, underscores, dots or colons in the figure name.")
+        label = "fig:" + key
+    lines = picture.rstrip("\n").splitlines()
+    result = []
+    while lines and lines[0].startswith("%"):
+        result.append(lines.pop(0))
+    if placement == "H":
+        result.append(r"% Also requires \usepackage{float}")
+    option = f"[{placement}]" if placement else ""
+    result.append(r"\begin{figure}" + option)
+    if centre:
+        result.append(r"  \centering")
+    result.extend("  " + line for line in lines)
+    caption = caption.strip()
+    if caption:
+        result.append(r"  \caption{" + (caption if latex_caption else tex_text(caption)) + "}")
+    elif label:
+        result.append(r"  \refstepcounter{figure}")
+    if label:
+        result.append(r"  \label{" + label + "}")
+    return "\n".join(result + [r"\end{figure}", ""])
+
+
+LEGACY_FIELDS = {"shape", "fill", "line", "thick", "font", "size", "colour"}
+STYLE_FIELDS = tuple(k for k in DEFAULTS["node"] if k not in ("kind", "label")) + ("edge_count",)
+ARROW_STYLES = {"Solid": ((), "last", "->"), "Dashed": ((8,4), "last", "->,dashed"),
+                "Dotted": ((2,4), "last", "->,dotted"), "Double-headed": ((), "both", "<->"),
+                "Plain line": ((), "none", "-")}
+
+def apply_style_values(node, values):
+    node.update(values)
+    if node.get("edge_count") is None:
+        node.pop("edge_count", None)
+
+
+
+def style_values(node):
+    return {key: node.get(key) for key in STYLE_FIELDS}
+
+
+def transition_value(label):
+    """Recognise common probability labels without evaluating expressions."""
+    text = label.strip().strip("$").strip()
+    match = re.fullmatch(r"\\(?:d|t)?frac\s*\{([+-]?\d+)\}\s*\{(\d+)\}", text)
+    if match:
+        text = "/".join(match.groups())
+    percent = text.endswith("%")
+    number = text[:-1].strip() if percent else text
+    number = re.sub(r"\s*/\s*", "/", number)
+    if len(number) > 80 or not re.fullmatch(r"[+-]?(?:\d+/\d+|\d+(?:\.\d*)?|\.\d+)", number):
+        return None
+    try:
+        value = Fraction(number)
+        return value / 100 if percent else value
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+def transition_table(scene, order):
+    cells = {}
+    free = 0
+    for uid, edge in scene.items():
+        if edge["kind"] != "arrow":
+            continue
+        pair = tuple(edge[k].get("node") for k in ("start", "end"))
+        if None in pair:
+            free += 1
+            continue
+        cells.setdefault(pair, []).append((uid, edge["label"].strip()))
+    rows = []
+    for src in order:
+        row = []
+        total = Fraction()
+        valid = True
+        known = True
+        for dst in order:
+            labels = [label for _, label in cells.get((src, dst), ())]
+            values = [transition_value(label) for label in labels]
+            if None in values:
+                known = False
+                row.append(" + ".join(label or "?" for label in labels))
+            else:
+                value = sum(values, Fraction())
+                total += value
+                row.append(str(value))
+            valid &= all(0 <= v <= 1 for v in values if v is not None)
+        status = "Invalid probability" if not valid else "Unresolved" if not known else "OK" if total == 1 else "Check total"
+        rows.append((row, str(total) if known else "?", status))
+    return cells, rows, free
+
+
+class RecoveryDraft:
+    """An exclusive SQLite lock identifies a live editor, including across processes."""
+    def __init__(self, path):
+        self.path = path
+        self.db = sqlite3.connect(path, timeout=0)
+        try:
+            self.db.execute("PRAGMA locking_mode=EXCLUSIVE")
+            self.db.execute("BEGIN EXCLUSIVE")
+            self.db.execute("CREATE TABLE IF NOT EXISTS draft (id INTEGER PRIMARY KEY, payload TEXT)")
+            self.db.commit()
+        except Exception:
+            self.db.close()
+            raise
+
+    def read(self):
+        row = self.db.execute("SELECT payload FROM draft WHERE id=1").fetchone()
+        return row[0] if row else None
+
+    def write(self, payload):
+        with self.db:
+            if payload is None:
+                self.db.execute("DELETE FROM draft")
+            else:
+                self.db.execute("INSERT OR REPLACE INTO draft VALUES (1, ?)", (payload,))
+
+    def discard(self):
+        self.write(None)
+        self.db.close()
+        self.path.unlink(missing_ok=True)
+
+
 class Editor:
     def __init__(self, root):
         self.root = root
@@ -342,6 +487,9 @@ class Editor:
         root.minsize(720, 640)
         self.scene = {}
         self.defaults = copy.deepcopy(DEFAULTS)
+        for default in self.defaults.values():
+            default["syntax"] = "LaTeX maths"
+        self.folds = {}
         self.last_arrow = self.defaults["arrow"].copy()
         self.selected = self.drag = self.clip = self.path = None
         self.selection = set()
@@ -361,17 +509,36 @@ class Editor:
         self.margins = (10,10,10,10)
         self.page_anchors = (3,3)
         self.style_clip = None
+        self.styles = {}
+        self.state_order = []
+        self.matrix_win = None
+        self.recovery = self.last_draft = None
         self.saved_settings = self.settings()
         self.status = tk.StringVar(value="Choose Node to place a shape, or Arrow to connect two points.")
         self.scale, self.origin = 2., (20, 20)
         bar = ttk.Frame(root, padding=8)
         bar.pack(fill="x")
         ttk.Label(bar, text="Diagram Studio", font=("Segoe UI", 16, "bold")).pack(side="left", padx=8)
+        self.dark_workspace = tk.BooleanVar(value=False)
+        self.dark_page = tk.BooleanVar(value=False)
+        self.style = ttk.Style(root)
+        self.style.theme_use("clam")
         self.mc_mode = tk.BooleanVar(value=False)
         self.auto_curve = tk.BooleanVar(value=True)
         self.curve_mm = 15.
         self.suggestions = {}
         self.key_path = Path(os.getenv("APPDATA") or Path.home()) / "DiagramStudio" / "keymap.json"
+        self.catalog_path = self.key_path.with_name("node-styles.sqlite")
+        self.recent_styles = {}
+        self.recovery_dir = self.key_path.parent / "Recovery"
+        self.appearance_path = self.key_path.with_name("appearance.json")
+        try:
+            prefs = json.loads(self.appearance_path.read_text(encoding="utf-8"))
+            if isinstance(prefs, dict):
+                self.dark_workspace.set(prefs.get("dark_workspace") is True)
+                self.dark_page.set(prefs.get("dark_page") is True)
+        except (ValueError, OSError):
+            pass
         self.keys = DEFAULT_KEYS.copy()
         try:
             saved = self.keys | json.loads(self.key_path.read_text(encoding="utf-8"))
@@ -381,10 +548,12 @@ class Editor:
             pass
         self.bound_keys = []
         self.key_window = None
-        for title in ("File", "View", "Anchors", "Markov chain", "Help"):
+        self.toolbar_menus = []
+        for title in ("File", "View", "Styles", "Anchors", "Markov chain", "Help"):
             button = ttk.Menubutton(bar, text=title)
             button.pack(side="left", padx=3)
             menu = tk.Menu(button, tearoff=False)
+            self.toolbar_menus.append(menu)
             button.configure(menu=menu)
             if title == "Help":
                 menu.add_command(label="Keymap…", command=self.keymap_dialog)
@@ -394,9 +563,15 @@ class Editor:
                 menu.add_command(label="Save…", accelerator="Ctrl+S", command=self.save)
                 menu.add_command(label="New",command=self.new)
             elif title == "View":
+                menu.add_checkbutton(label="Dark workspace", variable=self.dark_workspace, command=self.change_appearance)
+                menu.add_checkbutton(label="Dark page preview", variable=self.dark_page, command=self.change_appearance)
+                menu.add_separator()
                 for name in ("Margins","Canvas","Page anchors"):
                     menu.add_command(label=name+"…",command=lambda name=name:self.configure_page(name))
                 menu.add_checkbutton(label="Exceed margins",variable=self.exceed,command=self.draw)
+            elif title == "Styles":
+                self.named_menu = menu
+                menu.configure(postcommand=self.styles_menu)
             elif title == "Anchors":
                 self.anchor_menu = menu
                 menu.add_checkbutton(label="Corners",variable=self.corners,command=self.draw)
@@ -409,19 +584,42 @@ class Editor:
                                      command=self.change_markov_mode)
                 menu.add_checkbutton(label="Automatically curve new transitions", variable=self.auto_curve)
                 menu.add_command(label="Set curve magnitude…", command=self.set_curve)
-        ttk.Button(bar, text="Compile TikZ", command=self.export).pack(side="right")
+                menu.add_separator()
+                menu.add_command(label="Transition matrix…", command=self.matrix_dialog)
+        ttk.Button(bar, text="Compile TikZ", style="Export.TButton", command=self.export).pack(side="right")
         ttk.Label(root, textvariable=self.status, padding=6).pack(side="bottom", fill="x")
-        panel = ttk.Frame(root, padding=12, width=230)
-        panel.pack(side="left", fill="y")
-        ttk.Label(panel, text="Drawing tools", font=("Segoe UI", 11, "bold")).pack(anchor="w")
-        for value, title in [("select","Select"), ("node","Node"), ("arrow","Arrow")]:
-            btn = ttk.Radiobutton(panel, text=title, value=value, variable=self.shown_tool,
-                                  command=lambda v=value: self.choose_tool(v))
-            btn.pack(anchor="w", pady=2)
-        ttk.Button(panel,text="Fit page",command=self.reset_view).pack(fill="x",pady=(4,0))
-        ttk.Separator(panel).pack(fill="x", pady=10)
-        self.props = ttk.Frame(panel)
-        self.props.pack(fill="x")
+        rail = ttk.Frame(root, padding=(6, 10))
+        rail.pack(side="left", fill="y")
+        for value, title in (("select", "Select"), ("node", "Node"), ("arrow", "Arrow")):
+            btn = ttk.Radiobutton(rail, text=title, value=value, style="Tool.TRadiobutton",
+                                  variable=self.shown_tool, command=lambda v=value: self.choose_tool(v))
+            btn.pack(fill="x", pady=2)
+            self.shortcut_hint(btn, title + " tool")
+        ttk.Separator(rail).pack(fill="x", pady=8)
+        ttk.Button(rail, text="Fit page", command=self.reset_view).pack(fill="x")
+        panel = ttk.Frame(root, padding=(8, 10), width=280)
+        panel.pack(side="right", fill="y")
+        panel.pack_propagate(False)
+        ttk.Label(panel, text="Inspector", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+        ttk.Separator(panel).pack(fill="x", pady=(8, 12))
+        self.apply_button = ttk.Button(panel, text="Apply properties", state="disabled")
+        self.apply_button.pack(side="bottom", fill="x", pady=(6,0))
+        self.shortcut_hint(self.apply_button, "Apply properties")
+        self.inspector_view = tk.Canvas(panel, width=210, highlightthickness=0, yscrollincrement=16)
+        self.inspector_view.pack(fill="both", expand=True)
+        def scroll_inspector(ev):
+            if not (ev.widget == self.inspector_view or str(ev.widget).startswith(str(self.inspector_view) + ".")):
+                return
+            if self.props.winfo_height() <= self.inspector_view.winfo_height():
+                return
+            units = -1 if ev.num == 4 or ev.delta > 0 else 1
+            self.inspector_view.yview_scroll(units * 3, "units")
+        for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            root.bind(event, scroll_inspector, add="+")
+        self.props = ttk.Frame(self.inspector_view)
+        window = self.inspector_view.create_window(0, 0, window=self.props, anchor="nw")
+        self.inspector_view.bind("<Configure>", lambda ev:self.inspector_view.itemconfigure(window,width=ev.width))
+        self.props.bind("<Configure>", lambda ev:self.inspector_view.configure(scrollregion=self.inspector_view.bbox("all")))
         self.canvas = tk.Canvas(root, bg="#d8dfe4", highlightthickness=0, takefocus=True)
         self.canvas.pack(expand=True, fill="both")
         for event, fn in [("<Configure>", self.fit), ("<Button-1>", self.press),
@@ -431,9 +629,456 @@ class Editor:
         self.canvas.bind("<ButtonPress-2>",lambda ev: setattr(self,"pan",(ev.x,ev.y,self.origin)))
         self.canvas.bind("<B2-Motion>",self.pan_view)
         root.bind("<FocusOut>", lambda ev: self.shown_tool.set(self.tool.get()) if ev.widget == root else None)
+        self.apply_appearance()
         self.install_keys()
+        root.after_idle(self.recover_session)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.inspector()
+
+    def change_appearance(self):
+        self.apply_appearance()
+        prefs = {"dark_workspace": self.dark_workspace.get(), "dark_page": self.dark_page.get()}
+        try:
+            self.appearance_path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.appearance_path.parent,
+                                    delete=False) as tmp:
+                json.dump(prefs, tmp)
+            os.replace(tmp.name, self.appearance_path)
+        except OSError:
+            self.status.set("Appearance applied for this session. Preferences could not be saved.")
+
+    def apply_appearance(self):
+        dark = self.dark_workspace.get()
+        panel, field, ink, edge, hover, accent, desk = (
+            ("#292d35", "#20232a", "#f0f2f7", "#444b57", "#39414e", "#315b94", "#191c22")
+            if dark else
+            ("#f7f8fa", "#ffffff", "#232a35", "#c8ced7", "#e5ebf3", "#315b94", "#d3d8df")
+        )
+        style = self.style
+        style.configure(".", background=panel, foreground=ink, fieldbackground=field,
+                        bordercolor=edge, lightcolor=panel, darkcolor=edge,
+                        arrowcolor=ink, insertcolor=ink, selectbackground=accent,
+                        selectforeground="white")
+        for name in ("TButton", "TMenubutton", "TCombobox"):
+            style.map(name, background=[("active", hover), ("!disabled", panel)],
+                      foreground=[("!disabled", ink)])
+        style.map("TCombobox", fieldbackground=[("readonly", field)])
+        style.configure("Export.TButton", padding=(10, 5), foreground="white", background=accent)
+        style.map("Export.TButton", background=[("active", "#3c70ad"), ("!disabled", accent)],
+                  foreground=[("!disabled", "white")])
+        style.layout("Tool.TRadiobutton", style.layout("TButton"))
+        style.configure("Tool.TRadiobutton", padding=(7, 6), anchor="w")
+        style.map("Tool.TRadiobutton", background=[("selected", accent), ("active", hover)],
+                  foreground=[("selected", "white"), ("!disabled", ink)])
+        style.configure("Treeview", background=field, fieldbackground=field, foreground=ink)
+        style.map("Treeview", foreground=[("selected","white"),("!selected",ink)],
+                  background=[("selected",accent),("!selected",field)])
+        style.map("Treeview.Heading", foreground=[("!disabled",ink)],
+                  background=[("active",hover),("!active",panel)])
+        self.inspector_view.configure(bg=panel)
+        self.root.configure(background=panel)
+        self.canvas.configure(background=desk)
+        if self.root.tk.call("tk", "windowingsystem") != "win32":
+            for pattern, value in (("background", panel), ("foreground", ink),
+                                   ("activeBackground", accent), ("activeForeground", "white")):
+                self.root.option_add("*Menu." + pattern, value)
+            for menu in self.toolbar_menus:
+                menu.configure(background=panel, foreground=ink, activebackground=accent,
+                               activeforeground="white")
+        self.root.option_add("*TCombobox*Listbox.background", field)
+        self.root.option_add("*TCombobox*Listbox.foreground", ink)
+        self.draw()
+
+    @lru_cache(maxsize=512)
+    def dark_page_colour(self, colour):
+        rgb = self.root.winfo_rgb(colour)
+        hue, light, saturation = colorsys.rgb_to_hls(*(v / 65535 for v in rgb))
+        adjusted = colorsys.hls_to_rgb(hue, 0.95 - 0.82 * light, saturation * 0.85)
+        return "#" + "".join(f"{round(v * 255):02x}" for v in adjusted)
+
+    def style_names(self):
+        if self.catalog_path.exists():
+            try:
+                with closing(sqlite3.connect(self.catalog_path)) as db:
+                    self.recent_styles = {n:json.loads(v) for n,v in db.execute(
+                        "SELECT name, fields FROM styles ORDER BY used DESC, name")}
+            except (ValueError, sqlite3.Error) as err:
+                self.status.set(f"Could not load saved styles · {err}")
+        return list(dict.fromkeys([*self.recent_styles, *sorted(self.styles)]))
+
+    def remember_style(self, name):
+        fields = self.styles[name].copy()
+        self.recent_styles[name] = fields
+        try:
+            self.catalog_path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.catalog_path)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS styles (name TEXT PRIMARY KEY, fields TEXT, used INTEGER)")
+                db.execute("INSERT OR REPLACE INTO styles VALUES (?,?,?)", (name, json.dumps(fields), time.time_ns()))
+        except (OSError, sqlite3.Error) as err:
+            self.status.set(f"Could not save style · {err}")
+
+    def arrow_style(self, name):
+        arrows = [self.scene[k] for k in self.selection if self.scene[k]["kind"] == "arrow"]
+        if arrows:
+            self.checkpoint()
+        for arrow in [*arrows, self.defaults["arrow"], self.last_arrow]:
+            arrow["arrow_style"] = name
+        self.draw()
+
+    def styles_menu(self):
+        menu = self.named_menu
+        menu.delete(0, "end")
+        nodes = [k for k in self.selection if self.scene[k]["kind"] == "node"]
+        menu.add_command(label="Create from selected node…", command=self.create_style,
+                         state="normal" if len(nodes) == 1 else "disabled")
+        menu.add_command(label="Detach selected nodes", command=lambda: self.assign_style(None),
+                         state="normal" if any("style" in self.scene[k] for k in nodes) else "disabled")
+        if self.styles:
+            menu.add_separator()
+        for name in self.style_names():
+            menu.add_command(label=name, command=lambda n=name: self.assign_style(n),
+                             state="normal" if nodes else "disabled")
+
+        menu.add_separator()
+        if not hasattr(self, "arrow_styles_menu"):
+            self.arrow_styles_menu = tk.Menu(menu, tearoff=False)
+            for name in ARROW_STYLES:
+                self.arrow_styles_menu.add_command(label=name, command=lambda n=name:self.arrow_style(n))
+        menu.add_cascade(label="Arrow style", menu=self.arrow_styles_menu)
+
+    def create_style(self):
+        node = next(self.scene[k] for k in self.selection if self.scene[k]["kind"] == "node")
+        name = simpledialog.askstring("Named style", "Style name", parent=self.root)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        if name in self.style_names():
+            messagebox.showinfo("Named style", "Choose a new name, or select the existing style from Styles.")
+            return
+        self.checkpoint()
+        self.styles[name] = style_values(node)
+        self.remember_style(name)
+        node["style"] = name
+        self.inspector()
+        self.draw()
+
+    def assign_style(self, name):
+        nodes = [self.scene[k] for k in self.selection if self.scene[k]["kind"] == "node"]
+        if not nodes:
+            return
+        self.checkpoint()
+        if name is not None:
+            if name not in self.styles:
+                self.styles[name] = self.recent_styles[name].copy()
+            self.remember_style(name)
+        for node in nodes:
+            if name is None:
+                node.pop("style", None)
+            else:
+                apply_style_values(node, self.styles[name])
+                node["style"] = name
+        self.inspector()
+        self.draw()
+
+    def propagate_style(self, node):
+        name = node.get("style")
+        if name in self.styles:
+            values = style_values(node)
+            if self.styles[name] == values:
+                return
+            self.styles[name] = values
+            self.remember_style(name)
+            for item in self.scene.values():
+                if item.get("style") == name:
+                    apply_style_values(item, values)
+
+    def move_selection(self, offsets):
+        before = {uid: copy.deepcopy(self.scene[uid]) for uid in offsets}
+        for uid, (dx, dy) in offsets.items():
+            self.translate(self.scene[uid], dx, dy)
+        if not self.within_margins(offsets):
+            self.scene.update(before)
+            self.status.set("The selection would cross a margin.")
+            return
+        if all(self.scene[k] == e for k, e in before.items()):
+            return
+        after = {k: self.scene[k] for k in before}
+        self.scene.update(before)
+        self.checkpoint()
+        self.scene.update(after)
+        self.suggestions.clear()
+        self.inspector()
+        self.draw()
+
+    def align_nodes(self, axis, position):
+        boxes = {uid: self.bounds(self.scene[uid], self.scene) for uid in self.selection
+                 if self.scene[uid]["kind"] == "node"}
+        if len(boxes) < 2:
+            self.status.set("Select at least two nodes to align.")
+            return
+        low = min(b[axis] for b in boxes.values())
+        high = max(b[axis+2] for b in boxes.values())
+        target = (low, (low+high)/2, high)[position]
+        offsets = {}
+        for uid, b in boxes.items():
+            delta = target - (b[axis], (b[axis]+b[axis+2])/2, b[axis+2])[position]
+            offsets[uid] = (0, delta) if axis else (delta, 0)
+        self.move_selection(offsets)
+
+    def matrix_dialog(self):
+        if self.matrix_win is not None:
+            self.matrix_win.lift()
+            return
+        win = self.matrix_win = tk.Toplevel(self.root)
+        win.title("Transition matrix")
+        win.geometry("760x400")
+        frame = ttk.Frame(win, padding=8)
+        frame.pack(fill="both", expand=True)
+        tree = self.matrix_tree = ttk.Treeview(frame, show="tree headings", selectmode="browse")
+        tree.grid(row=0, column=0, sticky="nsew")
+        for orient, axis, row, col, sticky in (("horizontal","x",1,0,"ew"), ("vertical","y",0,1,"ns")):
+            scroll = ttk.Scrollbar(frame, orient=orient, command=getattr(tree, axis+"view"))
+            tree.configure(**{axis+"scrollcommand": scroll.set})
+            scroll.grid(row=row, column=col, sticky=sticky)
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        bar = ttk.Frame(win, padding=6)
+        bar.pack(fill="x")
+        self.matrix_note = tk.StringVar()
+        ttk.Label(bar, textvariable=self.matrix_note).pack(side="left")
+        for label, step in (("Move state down",1), ("Move state up",-1)):
+            ttk.Button(bar, text=label, command=lambda d=step: self.reorder_state(d)).pack(side="right")
+        ttk.Button(bar, text="Export transition matrix", command=self.export_matrix).pack(side="right", padx=4)
+        drag = {}
+        def state_at(ev, axis):
+            if axis == "tree":
+                return tree.identify_row(ev.y)
+            col = tree.identify_column(ev.x)
+            i = int(col[1:])-1 if col else -1
+            return self.matrix_ids[i] if 0 <= i < len(self.matrix_ids) else None
+        def start_drag(ev):
+            drag.clear()
+            axis = tree.identify_region(ev.x,ev.y)
+            if axis in ("tree","heading"):
+                uid = state_at(ev,axis)
+                if uid:
+                    drag.update(axis=axis, uid=uid, x=ev.x, y=ev.y)
+        tree.bind("<ButtonPress-1>", start_drag)
+        def choose(ev):
+            if drag:
+                start = drag.copy()
+                drag.clear()
+                if max(abs(start["x"]-ev.x),abs(start["y"]-ev.y)) >= 4:
+                    target = state_at(ev,start["axis"])
+                    if target in self.matrix_ids and start["uid"] in self.matrix_ids:
+                        self.move_state(start["uid"], self.matrix_ids.index(target))
+                    return
+            row = tree.identify_row(ev.y)
+            col = tree.identify_column(ev.x)
+            if not row or not col or tree.identify_region(ev.x, ev.y) != "cell":
+                return
+            index = int(col[1:])-1
+            if 0 <= index < len(self.matrix_ids):
+                ids = self.matrix_cells.get((row, self.matrix_ids[index]), ())
+                self.select([uid for uid, _ in ids])
+                self.inspector(focus_label=bool(self.selected))
+                self.draw()
+        tree.bind("<ButtonRelease-1>", choose)
+        def close():
+            self.matrix_win = None
+            win.destroy()
+            self.draw()
+        win.protocol("WM_DELETE_WINDOW", close)
+        self.matrix_signature = None
+        self.refresh_matrix()
+
+    def export_matrix(self):
+        self.refresh_matrix()
+        if not self.matrix_ids:
+            messagebox.showinfo("Transition matrix","Add a state first.", parent=self.matrix_win)
+            return
+        def term(uid, label):
+            v = transition_value(label)
+            if v is not None:
+                return fraction(v)
+            if not label:
+                return "?"
+            if self.scene[uid].get("syntax") == "LaTeX maths":
+                return label.strip("$")
+            return label if re.fullmatch(r"[A-Za-z0-9 ().+/-]+",label) else r"\text{" + tex_text(label) + "}"
+        def fraction(v):
+            return str(v.numerator) if v.denominator==1 else rf"\frac{{{v.numerator}}}{{{v.denominator}}}"
+        rows = []
+        for src in self.matrix_ids:
+            row = []
+            for dst in self.matrix_ids:
+                labels = self.matrix_cells.get((src,dst), [])
+                nums = [transition_value(label) for _,label in labels]
+                row.append(fraction(sum(nums,Fraction())) if all(v is not None for v in nums)
+                           else " + ".join(term(uid,label) for uid,label in labels))
+            rows.append(" & ".join(row))
+        code = "% Requires \\usepackage{amsmath}\n\\[\n\\begin{bmatrix}\n" + (" " + r"\\" + "\n").join(rows) + "\n\\end{bmatrix}\n\\]\n"
+        win = tk.Toplevel(self.matrix_win)
+        win.title("Export transition matrix")
+        bar = ttk.Frame(win,padding=6)
+        bar.pack(fill="x")
+        def copy_code():
+            win.clipboard_clear()
+            win.clipboard_append(code)
+        def save_code():
+            path = filedialog.asksaveasfilename(parent=win,defaultextension=".tex",initialfile="matrix.tex")
+            if path:
+                try:
+                    Path(path).write_text(code,encoding="utf-8")
+                except OSError as err:
+                    messagebox.showerror("Save failed",str(err),parent=win)
+        ttk.Button(bar,text="Copy LaTeX",command=copy_code).pack(side="left")
+        ttk.Button(bar,text="Save .tex",command=save_code).pack(side="left")
+        box = tk.Text(win,width=72,height=16)
+        box.pack(expand=True,fill="both")
+        box.insert("1.0",code)
+        box.configure(state="disabled")
+
+    def refresh_matrix(self):
+        ids = [k for k,e in self.scene.items() if e["kind"] == "node"]
+        order = [k for k in self.state_order if k in self.scene and self.scene[k]["kind"] == "node"]
+        used = set(order)
+        order.extend(k for k in ids if k not in used)
+        labels = [self.scene[k]["label"] or "State" for k in order]
+        signature = (tuple(order), tuple(labels), tuple((k,e["start"].get("node"),e["end"].get("node"),e["label"])
+                     for k,e in self.scene.items() if e["kind"] == "arrow"))
+        if signature == self.matrix_signature:
+            return
+        self.matrix_signature = signature
+        self.matrix_ids = order
+        self.matrix_cells, rows, free = transition_table(self.scene, order)
+        tree = self.matrix_tree
+        previous = tree.selection()
+        tree.delete(*tree.get_children())
+        cols = [f"s{i}" for i in range(len(order))] + ["total","status"]
+        tree.configure(columns=cols)
+        headers = [f"{i+1}. {label}" for i,label in enumerate(labels)]
+        for key, title in zip(["#0"]+cols, ["From / To"]+headers+["Row total","Check"]):
+            tree.heading(key, text=title)
+            tree.column(key, width=max(82,min(210,len(title)*9+16)), stretch=False)
+        for uid, header, (values,total,status) in zip(order, headers, rows):
+            tree.insert("", "end", iid=uid, text=header, values=values+[total,status])
+        if previous and previous[0] in order:
+            tree.selection_set(previous[0])
+        self.matrix_note.set(f"{len(order)} states · {free} unattached arrows excluded")
+
+    def reorder_state(self, step):
+        selected = self.matrix_tree.selection()
+        if not selected:
+            return
+        self.move_state(selected[0], self.matrix_ids.index(selected[0])+step)
+
+    def move_state(self, uid, j):
+        order = self.matrix_ids.copy()
+        i = order.index(uid)
+        if i != j and 0 <= j < len(order):
+            self.checkpoint()
+            order.insert(j,order.pop(i))
+            self.state_order = order
+            self.refresh_matrix()
+            self.matrix_tree.selection_set(uid)
+            self.matrix_tree.see(uid)
+
+    def project_document(self):
+        return {"version": 1, "elements": self.scene, "settings": self.settings()}
+
+    def autosave(self):
+        try:
+            if not self.drag:
+                payload = None
+                if self.scene != self.saved or self.settings() != self.saved_settings:
+                    payload = json.dumps({"project": self.project_document(),
+                                          "source": str(self.path) if self.path else None})
+                if payload != self.last_draft:
+                    if self.recovery is None:
+                        self.recovery_dir.mkdir(parents=True, exist_ok=True)
+                        self.recovery = RecoveryDraft(self.recovery_dir / (uuid4().hex + ".sqlite"))
+                    self.recovery.write(payload)
+                    self.last_draft = payload
+        except (OSError, sqlite3.Error) as err:
+            self.status.set(f"Autosave unavailable · {err}")
+        finally:
+            self.root.after(5000, self.autosave)
+
+    def clear_draft(self):
+        if self.recovery:
+            try:
+                self.recovery.discard()
+            except (OSError, sqlite3.Error) as err:
+                self.status.set(f"Could not remove the recovery draft · {err}")
+            self.recovery = None
+        self.last_draft = None
+
+    def recover_session(self):
+        for path in sorted(self.recovery_dir.glob("*.sqlite"), key=lambda p: p.name):
+            try:
+                draft = RecoveryDraft(path)
+            except (OSError, sqlite3.Error):
+                continue
+            try:
+                payload = draft.read()
+                if not payload:
+                    draft.discard()
+                    continue
+                record = json.loads(payload)
+                scene, settings = self.decode_project(record["project"])
+                source = Path(record["source"]) if record.get("source") else None
+                answer = messagebox.askyesnocancel("Recover diagram",
+                    f"Restore {source.name if source else 'Untitled diagram'} ({len(scene)} elements)?"
+                    "\nYes restores it. No discards it. Cancel keeps it for later.", parent=self.root)
+                if answer is None:
+                    draft.db.close()
+                    break
+                if not answer:
+                    draft.discard()
+                    continue
+                self.install_project(scene, settings, source)
+                self.saved = None  # A recovered document must prompt for an explicit save.
+                self.recovery = draft
+                self.last_draft = payload
+                break
+            except (ValueError, TypeError, KeyError, AttributeError, IndexError, OSError, sqlite3.Error) as err:
+                draft.db.close()
+                self.status.set(f"Could not restore {path.name} · {err}")
+        self.root.after(5000, self.autosave)
+
+    def shortcut_hint(self, widget, action):
+        pending = tip = None
+        def hide(event=None):
+            nonlocal pending, tip
+            if pending is not None:
+                widget.after_cancel(pending)
+                pending = None
+            if tip is not None:
+                tip.destroy()
+                tip = None
+        def show():
+            nonlocal pending, tip
+            pending = None
+            tip = tk.Toplevel(widget)
+            tip.withdraw()
+            tip.overrideredirect(True)
+            hint = display_key(self.keys.get(action, action))
+            ttk.Label(tip, text=hint, padding=(7,3), relief="solid", borderwidth=1).pack()
+            tip.update_idletasks()
+            x = min(widget.winfo_pointerx()+10, widget.winfo_screenwidth()-tip.winfo_reqwidth())
+            y = widget.winfo_rooty()+widget.winfo_height()+3
+            if y + tip.winfo_reqheight() > widget.winfo_screenheight():
+                y = widget.winfo_rooty()-tip.winfo_reqheight()-3
+            tip.geometry(f"+{max(0,x)}+{max(0,y)}")
+            tip.deiconify()
+        def enter(event):
+            nonlocal pending
+            hide()
+            pending = widget.after(450, show)
+        widget.bind("<Enter>", enter, add="+")
+        for event in ("<Leave>", "<ButtonPress>", "<Unmap>", "<Destroy>"):
+            widget.bind(event, hide, add="+")
 
     def tag_keys(self, widget):
         tags = widget.bindtags()
@@ -452,10 +1097,12 @@ class Editor:
         for binding in set(self.keys.values()):
             actions = [a for a, k in self.keys.items() if k == binding and KEYS[a][0] not in ("Hold","Wheel")]
             if actions:
-                bind("DiagramKeys", "<"+binding+">", lambda ev, actions=actions: self.run_key(ev,actions))
+                *mods, key = binding.split("-")
+                sequence = "<" + "-".join([*mods, "KeyPress", key]) + ">"
+                bind("DiagramKeys", sequence, lambda ev, actions=actions: self.run_key(ev,actions))
                 window = [a for a in actions if KEYS[a][0]=="Window" or a in ("Copy","Paste")]
                 if window:
-                    bind(str(self.root), "<"+binding+">", lambda ev, actions=window: self.run_key(ev,actions))
+                    bind(str(self.root), sequence, lambda ev, actions=window: self.run_key(ev,actions))
         modifier = self.keys["Select / toggle selection"]
         for side in ("L", "R"):
             bind(str(self.root), "<KeyPress-"+modifier+"_"+side+">", lambda ev: self.shown_tool.set("select"))
@@ -487,9 +1134,14 @@ class Editor:
                 return "break"
             if context != "Window" and context != scope and not (context=="Label" and widget==self.label_entry):
                 continue
-            if name in ("Next property","Previous property"):
+            if name in TOOLS:
+                self.choose_tool(TOOLS[name])
+            elif name in NUDGES:
+                self.move_selection({uid: NUDGES[name] for uid in self.selection})
+            elif name in ("Next property","Previous property"):
                 step = 1 if name=="Next property" else -1
-                target = controls[(controls.index(widget)+step) % len(controls)]
+                visible = [c for c in controls if c.winfo_ismapped()]
+                target = visible[(visible.index(widget)+step) % len(visible)]
                 target.focus_set()
                 if isinstance(target,ttk.Entry):
                     target.selection_range(0,"end")
@@ -590,7 +1242,9 @@ class Editor:
             refresh()
         buttons = ttk.Frame(win,padding=8)
         buttons.pack(fill="x")
-        ttk.Button(buttons,text="Change shortcut",command=edit).pack(side="left")
+        edit_button = ttk.Button(buttons,text="Change shortcut",command=edit)
+        edit_button.pack(side="left")
+        self.shortcut_hint(edit_button, "Return")
         ttk.Button(buttons,text="Restore defaults",command=reset).pack(side="left",padx=4)
         ttk.Button(buttons,text="Save",command=save).pack(side="right")
         table.bind("<Double-1>",edit)
@@ -599,7 +1253,7 @@ class Editor:
     def settings(self):
         return dict(page=list(self.page), margins=list(self.margins), guides=list(self.page_anchors),
                     count=self.anchor_count.get(), corners=self.corners.get(), edges=self.edges.get(),
-                    exceed=self.exceed.get())
+                    exceed=self.exceed.get(), styles=copy.deepcopy(self.styles), state_order=self.state_order.copy())
 
     @staticmethod
     def validate_settings(raw):
@@ -617,9 +1271,37 @@ class Editor:
             raise ValueError("Use 0 to 100 page anchors per axis.")
         if type(values["count"])!=int or not 1<=values["count"]<=100:
             raise ValueError("Use 1 to 100 anchors per edge.")
+        styles = values.setdefault("styles", {})
+        order = values.setdefault("state_order", [])
+        if not isinstance(order, list) or any(not isinstance(k, str) for k in order) or len(set(order)) != len(order):
+            raise ValueError("Invalid state order")
+        if not isinstance(styles, dict):
+            raise ValueError("Invalid named styles")
+        for name, fields in styles.items():
+            if not name.strip() or not isinstance(fields, dict) or not LEGACY_FIELDS <= set(fields) <= set(STYLE_FIELDS):
+                raise ValueError("Invalid named style")
+            if any(not isinstance(fields[k], (int,float)) or not 0 < fields[k] <= 1000
+                   for k in ("w","h") if k in fields):
+                raise ValueError("Invalid style dimensions")
+            count = fields.get("edge_count")
+            if count is not None and (type(count) != int or not 1 <= count <= 100):
+                raise ValueError("Invalid style anchor count")
+            if any(k in fields and fields[k] not in options for k, options in (
+                    ("horizontal", ("Left","Centre","Right")), ("vertical", ("Top","Middle","Bottom")),
+                    ("syntax", ("Plain text","LaTeX maths")))):
+                raise ValueError("Invalid style text options")
+            if fields["shape"] not in ("Rectangle","Circle","Triangle","Diamond"):
+                raise ValueError("Invalid style shape")
+            if fields["font"] not in FONT or any(not isinstance(fields[k], (float,int))
+                    or not 0 < fields[k] <= 1000 for k in ("size","thick")):
+                raise ValueError("Invalid style font or size")
+            if any(not re.fullmatch(r"#[0-9a-fA-F]{6}", fields[k]) for k in ("line","fill","colour")):
+                raise ValueError("Invalid style colour")
         return values
 
     def load_settings(self,values):
+        self.styles = copy.deepcopy(values["styles"])
+        self.state_order = values["state_order"].copy()
         self.page = tuple(values["page"])
         self.margins = tuple(values["margins"])
         self.page_anchors = tuple(values["guides"])
@@ -655,7 +1337,9 @@ class Editor:
                 self.fit()
             else:
                 self.draw()
-        ttk.Button(win,text="Apply",command=accept).grid(row=len(fields),columnspan=2,pady=5)
+        apply_button = ttk.Button(win,text="Apply",command=accept)
+        apply_button.grid(row=len(fields),columnspan=2,pady=5)
+        self.shortcut_hint(apply_button, "Return")
         win.bind("<Return>",accept)
         win.grab_set()
         fields[0].focus_set()
@@ -672,6 +1356,7 @@ class Editor:
     def new(self):
         if not self.leave():
             return
+        self.clear_draft()
         self.scene,self.saved,self.path,self.drag = {},{},None,None
         self.undo_stack.clear()
         self.redo_stack.clear()
@@ -919,7 +1604,7 @@ class Editor:
         return all(0 <= v <= bound for v, bound in zip(p, self.page))
 
     def checkpoint(self):
-        self.undo_stack.append(copy.deepcopy(self.scene))
+        self.undo_stack.append(copy.deepcopy((self.scene, self.styles, self.state_order)))
         del self.undo_stack[:-100]
         self.redo_stack.clear()
 
@@ -927,8 +1612,8 @@ class Editor:
         src, dst = (self.redo_stack,self.undo_stack) if redo else (self.undo_stack,self.redo_stack)
         if src:
             self.suggestions.clear()
-            dst.append(self.scene)
-            self.scene = src.pop()
+            dst.append((self.scene, self.styles, self.state_order))
+            self.scene, self.styles, self.state_order = src.pop()
             self.drag = None
             self.select(())
             self.inspector()
@@ -946,73 +1631,152 @@ class Editor:
         self.draw()
         self.canvas.focus_set()
         self.status.set({"select":"Drag a box to select. Use Help → Keymap for selection and snapping shortcuts.",
-                         "node":"Click the page to place a node.",
-                         "arrow":"Drag from start to end. See Help → Keymap for the snap override."}[self.tool.get()])
+                         "node":"Click to place a node. Drag its body to move or a corner to resize.",
+                         "arrow":"Drag to draw an arrow. Drag its handles to adjust the endpoints."}[self.tool.get()])
 
     def inspector(self, focus_label=False):
+        self.apply_button.configure(state="disabled", command="")
         self.property_controls = []
         self.label_entry = None
         for child in self.props.winfo_children():
             child.destroy()
         if len(self.selection)>1:
             ttk.Label(self.props,text=f"{len(self.selection)} elements selected").pack(anchor="w")
+            for axis, names in enumerate((("Left", "Centre X", "Right"), ("Top", "Centre Y", "Bottom"))):
+                bar = ttk.Frame(self.props)
+                bar.pack(fill="x", pady=2)
+                for position, title in enumerate(names):
+                    ttk.Button(bar, text=title, width=6, command=lambda a=axis,p=position:
+                               self.align_nodes(a,p)).pack(side="left", expand=True, fill="x")
             for axis,title in enumerate(("Horizontal gaps","Vertical gaps")):
                 ttk.Button(self.props,text="Distribute · "+title,command=lambda i=axis:self.distribute(i)).pack(fill="x",pady=3)
             return
         e = self.scene.get(self.selected) or self.drawing_defaults(self.tool.get())
         if not e:
+            ttk.Label(self.props, text="Select an element to edit its properties.", wraplength=210).pack(anchor="w")
             return
-        ttk.Label(self.props, text=e["kind"].title()+" properties", font=("Segoe UI",11,"bold")).grid(
-            row=0,columnspan=2,sticky="w",pady=(0,8))
-        fields = ([("shape","Shape",["Circle","Triangle","Rectangle","Diamond"]),("w","Width (mm)",float),
-                   ("h","Height (mm)",float),("fill","Fill","colour"),
-                   ("horizontal","Text position",["Left","Centre","Right"]),
-                   ("vertical","Text height",["Top","Middle","Bottom"])] if e["kind"]=="node" else
-                  [("route","Connector",["Direct","Elbow H-V","Elbow V-H","Custom"] +
-                    (["Self-loop"] if e.get("route")=="Self-loop" or any("node" in e.get(k,{}) for k in ("start","end")) else [])),
-                   ("bend","Curve (mm)",float),("align","Label angle",["Along arrow","Vertical","Horizontal"])])
-        fields += [("line","Line colour","colour"),("thick","Stroke (mm)",float),
-                   ("syntax","Label mode",["Plain text","LaTeX maths"]),("label","Text",str),("font","Font",list(FONT)),("size","Text (pt)",float),
-                   ("colour","Text colour","colour")]
-        values = {}
-        controls = []
-        for row,(key,title,typ) in enumerate(fields,1):
-            ttk.Label(self.props,text=title).grid(row=row,column=0,sticky="w",padx=(0,5),pady=3)
-            var = tk.StringVar(value=e[key])
-            values[key] = var
-            if isinstance(typ,list):
-                widget = ttk.Combobox(self.props,textvariable=var,values=typ,state="readonly",width=12)
-            elif typ=="colour":
-                widget = tk.Button(self.props,textvariable=var,bg=var.get(),width=10)
-                def choose(v=var,w=widget):
-                    result = colorchooser.askcolor(v.get(),parent=self.root)[1]
-                    if result:
-                        v.set(result)
-                        w.config(bg=result)
-                widget.config(command=choose)
+        kind = e["kind"]
+        self.props.columnconfigure(0, weight=1)
+        fields, values, controls = [], {}, []
+        text_row = ttk.Frame(self.props)
+        text_row.grid(sticky="ew")
+        ttk.Label(text_row, text="Text").pack(anchor="w")
+        label = tk.StringVar(value=e["label"])
+        entry = self.label_entry = ttk.Entry(text_row, textvariable=label)
+        entry.pack(fill="x", pady=(2, 4))
+        initial = True
+        def label_changed(*_):
+            nonlocal initial
+            if self.selected and initial:
+                self.checkpoint()
+                initial = False
+            e["label"] = label.get()
+            self.draw()
+        label.trace_add("write", label_changed)
+        controls.append(entry)
+        maths = tk.BooleanVar(value=e["syntax"] == "LaTeX maths")
+        def toggle_maths():
+            if self.selected:
+                self.checkpoint()
+            e["syntax"] = "LaTeX maths" if maths.get() else "Plain text"
+            if kind == "node":
+                self.propagate_style(e)
+            self.draw()
+        toggle = ttk.Checkbutton(text_row, text="LaTeX maths", variable=maths, command=toggle_maths)
+        toggle.pack(anchor="w", pady=(0, 4))
+        controls.append(toggle)
+        if e.get("style"):
+            ttk.Label(text_row, text="Style · " + e["style"], wraplength=220).pack(anchor="w")
+
+        def section(parent, title, path, expanded=False):
+            key = (kind, path)
+            opened = self.folds.setdefault(key, expanded)
+            group = ttk.Frame(parent)
+            group.grid(sticky="ew")
+            group.columnconfigure(0, weight=1)
+            header = ttk.Button(group, takefocus=True)
+            header.grid(row=0, column=0, sticky="ew", pady=(3, 0))
+            body = ttk.Frame(group, padding=(8, 2, 0, 2))
+            body.grid(row=1, column=0, sticky="ew")
+            body.columnconfigure(0, weight=1)
+            def show(opened):
+                self.folds[key] = opened
+                header.configure(text=("▾  " if opened else "▸  ") + title)
+                if opened:
+                    body.grid()
+                else:
+                    body.grid_remove()
+            header.configure(command=lambda: show(not self.folds[key]))
+            show(opened)
+            return body
+
+        def field(parent, key, title, typ):
+            row = ttk.Frame(parent)
+            row.grid(sticky="ew", pady=2)
+            row.columnconfigure(1, weight=1)
+            ttk.Label(row, text=title).grid(row=0,column=0,sticky="w",padx=(0,6))
+            var = values[key] = tk.StringVar(value=e[key])
+            fields.append((key, title, typ))
+            if isinstance(typ, list):
+                w = ttk.Combobox(row,textvariable=var,values=typ,state="readonly",width=11)
+            elif typ == "colour":
+                w = tk.Button(row,textvariable=var,width=9,bg=var.get())
+                def choose():
+                    colour = colorchooser.askcolor(var.get(), parent=self.root)[1]
+                    if colour:
+                        var.set(colour)
+                        w.configure(bg=colour)
+                w.configure(command=choose)
             else:
-                widget = ttk.Entry(self.props,textvariable=var,width=14)
-            if key == "label":
-                # Commit text as it is typed, including when the next click places a node.
-                initial = [True]
-                def label_changed(*args, label=var):
-                    if self.selected and initial[0]:
-                        self.checkpoint()
-                        initial[0] = False
-                    e["label"] = label.get()
-                    self.draw()
-                var.trace_add("write", label_changed)
-                self.label_entry = widget
-                if focus_label:
-                    widget.focus_set()
-                    widget.selection_range(0, "end")
-                    widget.icursor("end")
-            controls.append(widget)
-            widget.grid(row=row,column=1,sticky="ew",pady=2)
+                w = ttk.Entry(row,textvariable=var,width=10)
+            w.grid(row=0,column=1,sticky="ew")
+            controls.append(w)
+            return row
+
+        if kind == "node":
+            shape = section(self.props, "Shape", "shape", True)
+            field(shape,"shape","Shape",["Circle","Triangle","Rectangle","Diamond"])
+            field(shape,"w","Width (mm)",float)
+            field(shape,"h","Height (mm)",float)
+            design = section(self.props,"Design","design")
+            paint = section(design,"Shape","design/shape",True)
+            field(paint,"fill","Fill","colour")
+            field(paint,"line","Line colour","colour")
+            field(paint,"thick","Stroke (mm)",float)
+            text = section(design,"Text","design/text",True)
+            field(text,"font","Font",list(FONT))
+            field(text,"size","Font size (pt)",float)
+            field(text,"colour","Text colour","colour")
+            field(text,"horizontal","Position",["Left","Centre","Right"])
+            field(text,"vertical","Height",["Top","Middle","Bottom"])
+        else:
+            connector = section(self.props,"Connector","connector",True)
+            routes = ["Direct","Elbow H-V","Elbow V-H","Custom"]
+            if e.get("route")=="Self-loop" or any("node" in e.get(k,{}) for k in ("start","end")):
+                routes.append("Self-loop")
+            field(connector,"route","Connector",routes)
+            curve = field(connector,"bend","Curve (mm)",float)
+            def show_curve(*_):
+                if values["route"].get()=="Direct":
+                    curve.grid()
+                else:
+                    curve.grid_remove()
+            values["route"].trace_add("write",show_curve)
+            show_curve()
+            text = section(self.props,"Label","label")
+            field(text,"align","Angle",["Along arrow","Vertical","Horizontal"])
+            field(text,"font","Font",list(FONT))
+            field(text,"size","Font size (pt)",float)
+            field(text,"colour","Text colour","colour")
+            line = section(self.props,"Line","line")
+            field(line,"line","Colour","colour")
+            field(line,"thick","Stroke (mm)",float)
         def apply(event=None):
-            edits = {}
+            edits = {"label": label.get(), "syntax": e["syntax"]}
             try:
                 for key,_,typ in fields:
+                    if key=="bend" and values["route"].get()!="Direct":
+                        continue
                     val = values[key].get()
                     if typ is float:
                         val = float(val)
@@ -1032,6 +1796,7 @@ class Editor:
                 make_loop(e,next(end for end in (e["start"],e["end"]) if "node" in end))
             e.update(edits)
             if e["kind"] == "node":
+                self.propagate_style(e)
                 self.defaults["node"].update(edits)
             elif not self.mc_mode.get():
                 style = edits.copy()
@@ -1043,14 +1808,18 @@ class Editor:
             self.canvas.focus_set()
             self.inspector()
             self.draw()
-        button = ttk.Button(self.props,text="Apply properties",command=apply)
-        button.grid(row=len(fields)+1,columnspan=2,pady=8)
-        controls.append(button)
+        self.apply_button.configure(command=apply, state="normal")
+        controls.append(self.apply_button)
         self.property_controls = controls
         self.apply_properties = apply
         for widget in controls:
             widget.configure(takefocus=True)
             self.tag_keys(widget)
+        if focus_label:
+            self.inspector_view.yview_moveto(0)
+            entry.focus_set()
+            entry.selection_range(0, "end")
+            entry.icursor("end")
 
     @staticmethod
     def delete_word(entry, backwards):
@@ -1072,17 +1841,22 @@ class Editor:
         cv = self.canvas
         cv.delete("all")
         self.images.clear()
-        cv.create_rectangle(*self.screen((0,0)),*self.screen(self.page),fill="white",outline="#afbac1")
+        dark = self.dark_page.get()
+        paper = self.dark_page_colour("white") if dark else "white"
+        selection_ink = "#76b9ff" if dark else BLUE
+        cv.create_rectangle(*self.screen((0,0)), *self.screen(self.page), fill=paper,
+                            outline="#697079" if dark else "#afbac1")
         left,top,right,bottom = self.content_box()
-        cv.create_rectangle(*self.screen((left,top)),*self.screen((right,bottom)),outline="#419458",dash=(5,3))
+        cv.create_rectangle(*self.screen((left,top)),*self.screen((right,bottom)),
+                            outline="#77ae89" if dark else "#419458", dash=(5,3))
         for uid,e in sorted((self.scene | self.suggestions).items(),key=lambda item:item[1]["kind"]=="node"):
+            if dark:
+                e = e | {k: self.dark_page_colour(e[k]) for k in ("fill", "line", "colour") if k in e}
             if uid in self.suggestions:
-                # Composite preview colours at half opacity over the white page.
                 def faded(colour):
-                    rgb = self.root.winfo_rgb(colour)
-                    return "#" + "".join(f"{round((channel / 257 + 255) / 2):02x}" for channel in rgb)
+                    channels = zip(self.root.winfo_rgb(colour), self.root.winfo_rgb(paper))
+                    return "#" + "".join(f"{round((a + b) / 514):02x}" for a, b in channels)
                 e = e | {"line": faded(e["line"]), "colour": faded(e["colour"])}
-
             width = max(1,e["thick"]*self.scale)
             angle = 0
             if e["kind"]=="node":
@@ -1098,7 +1872,8 @@ class Editor:
             else:
                 curved,pts = route_points(e,self.scene)
                 samples = [bezier(pts,t/40) for t in range(41)] if curved else pts
-                cv.create_line(*[self.screen(p) for p in samples],fill=e["line"],width=width,arrow="last",tags=(uid,))
+                dash, head, _ = ARROW_STYLES.get(e.get("arrow_style"), ARROW_STYLES["Solid"])
+                cv.create_line(*[self.screen(p) for p in samples],fill=e["line"],width=width,arrow=head,dash=dash,tags=(uid,))
                 pos,a,b = arrow_label(e,curved,pts)
                 angle = label_angle(e,a,b)
                 text_anchor = "center"
@@ -1117,7 +1892,7 @@ class Editor:
                     txt = cv.create_text(*self.screen(pos),text=(plain_text(e["label"]) if e["syntax"]=="Plain text" else e["label"]),angle=angle,anchor=text_anchor,fill=e["colour"],
                                          font=(FONT[e["font"]][0],-pixels),tags=(uid,))
                 if e["kind"]=="arrow":
-                    bg = cv.create_rectangle(*cv.bbox(txt),fill="white",outline="",tags=(uid,),
+                    bg = cv.create_rectangle(*cv.bbox(txt),fill=paper,outline="",tags=(uid,),
                                              stipple="gray50" if uid in self.suggestions else "")
                     cv.tag_lower(bg,txt)
                     if uid==self.selected:
@@ -1127,14 +1902,14 @@ class Editor:
             cv.create_line(*self.screen(a),*self.screen(b),fill="#3784ba",dash=(4,4))
         if len(self.selection)>1:
             l,t,r,b=self.selection_box(self.selection)
-            cv.create_rectangle(*self.screen((l,t)),*self.screen((r,b)),outline=BLUE,dash=(4,3))
+            cv.create_rectangle(*self.screen((l,t)),*self.screen((r,b)),outline=selection_ink,dash=(4,3))
             for i,p in enumerate(((l,t),(r,t),(r,b),(l,b))):
                 x,y=self.screen(p)
-                cv.create_rectangle(x-5,y-5,x+5,y+5,fill=BLUE,tags=(f"handle:group{i}","group_handles"))
+                cv.create_rectangle(x-5,y-5,x+5,y+5,fill=selection_ink,tags=(f"handle:group{i}","group_handles"))
             for uid in self.selection:
                 box=cv.bbox(uid)
                 if box:
-                    cv.create_rectangle(*box,outline=BLUE,dash=(3,2))
+                    cv.create_rectangle(*box,outline=selection_ink,dash=(3,2))
         e = self.scene.get(self.selected)
         loop_node = (e["start"].get("node") if e and e.get("route") == "Self-loop" else None)
         for uid, node in self.scene.items():
@@ -1142,7 +1917,7 @@ class Editor:
                 for port in self.ports_for(node):
                     location = anchor(node,port)
                     x, y = self.screen(location)
-                    cv.create_oval(x-2,y-2,x+2,y+2,fill="white",outline=BLUE,tags=(uid,))
+                    cv.create_oval(x-2,y-2,x+2,y+2,fill=paper,outline=selection_ink,tags=(uid,))
         if e:
             if e["kind"]=="node":
                 x,y,w,h=(e[k] for k in ("x","y","w","h"))
@@ -1163,9 +1938,16 @@ class Editor:
                     handles.append(("label",(location[0],location[1]+10/self.scale)))
             for key,p in handles:
                 x,y=self.screen(p)
-                cv.create_rectangle(x-4,y-4,x+4,y+4,fill="#ffdf8a" if key=="label" else "white",outline=BLUE,width=2,tags=("handle:"+key,))
+                cv.create_rectangle(x-4,y-4,x+4,y+4,fill="#ffdf8a" if key=="label" else paper,outline=selection_ink,width=2,tags=("handle:"+key,))
 
         cv.tag_raise("group_handles")
+        if self.matrix_win is not None:
+            for uid in self.selection:
+                if self.scene[uid]["kind"] == "arrow":
+                    for item in cv.find_withtag(uid):
+                        if cv.type(item) == "line":
+                            cv.itemconfigure(item, fill="#ec872b", width=max(3, self.scene[uid]["thick"]*self.scale))
+            self.refresh_matrix()
 
     def hit(self,x,y):
         for item in reversed(self.canvas.find_overlapping(x-3,y-3,x+3,y+3)):
@@ -1293,9 +2075,11 @@ class Editor:
         temporary_select = bool(select_modifier) and mode != "select"
         if temporary_select:
             mode = "select"
+        hit=self.hit(ev.x,ev.y)
+        if hit and (hit in self.selection or hit.startswith("handle:")):
+            mode = "select"
         if mode!="select" and not self.inside(p):
             return
-        hit=self.hit(ev.x,ev.y)
         if hit in self.suggestions and temporary_select:
             hit = None
         if hit in self.suggestions:
@@ -1305,7 +2089,7 @@ class Editor:
                 del self.scene[self.selected]
                 self.select(())
                 self.status.set("The suggested arrow would cross a margin.")
-            self.inspector()
+            self.inspector(focus_label=bool(self.selected))
             self.draw()
             return
         self.suggestions.clear()
@@ -1339,7 +2123,7 @@ class Editor:
                 baseline=self.selection.copy() if select_modifier and not temporary_select else set()
                 self.select(baseline)
                 self.drag=("marquee",(ev.x,ev.y,baseline))
-        focus = self.drag is None and self.selected and self.scene[self.selected]["kind"]=="node"
+        focus = self.drag is None and self.selected
         self.inspector(focus_label=focus)
         self.draw()
 
@@ -1460,7 +2244,7 @@ class Editor:
                 self.scene.pop(self.selected)
                 self.select(())
                 self.status.set("The arrow would cross a margin.")
-            focus = bool(self.selected and self.scene[self.selected]["kind"]=="node" and self.drag[0] in ("pending","marquee"))
+            focus = bool(self.selected and self.drag[0] in ("pending", "marquee", "newarrow", "offset"))
             self.guides.clear()
             self.drag=None
             self.inspector(focus_label=focus)
@@ -1491,31 +2275,42 @@ class Editor:
         self.suggestions.clear()
         self.select([uid])
         self.canvas.focus_set()
-        self.inspector()
+        self.inspector(focus_label=self.scene[uid]["kind"] == "arrow")
         self.draw()
         menu=tk.Menu(self.root,tearoff=False)
         def edit():
-            for child in self.props.winfo_children():
-                if isinstance(child,ttk.Entry):
-                    child.focus_set()
-                    break
+            if self.label_entry:
+                self.label_entry.focus_set()
+                self.label_entry.selection_range(0,"end")
         menu.add_command(label="Edit properties…",command=edit)
         e = self.scene[uid]
         def update(key, value):
             self.checkpoint()
             e[key] = value
+            if key in STYLE_FIELDS:
+                self.propagate_style(e)
             self.inspector()
             self.draw()
         if e["kind"]=="node":
+            styles = tk.Menu(menu, tearoff=False)
+            styles.add_command(label="Make style…", command=self.create_style)
+            recent = tk.Menu(styles, tearoff=False)
+            names = self.style_names()
+            for name in names:
+                recent.add_command(label=name, command=lambda n=name:self.assign_style(n))
+            styles.add_cascade(label="Apply style", menu=recent, state="normal" if names else "disabled")
+            menu.add_cascade(label="Styles", menu=styles)
             def copy_style():
-                self.style_clip={k:e[k] for k in DEFAULTS["node"] if k not in ("label","kind")}
+                self.style_clip=style_values(e)
             def paste_style():
                 self.checkpoint()
                 original=e.copy()
-                e.update(self.style_clip)
+                apply_style_values(e, self.style_clip)
                 if not self.within_margins(self.selection):
+                    e.clear()
                     e.update(original)
                     self.status.set("This style would cross a margin.")
+                self.propagate_style(e)
                 self.inspector(focus_label=True)
                 self.draw()
             menu.add_command(label="Copy styling",command=copy_style)
@@ -1629,6 +2424,8 @@ class Editor:
         ids={uid:uuid4().hex for uid in self.clip}
         for uid,original in self.clip.items():
             e=copy.deepcopy(original)
+            if "style" in e and self.styles.get(e["style"]) != style_values(e):
+                e.pop("style")
             self.translate(e,p[0]-center[0],p[1]-center[1])
             if e["kind"]=="arrow":
                 for key in ("start","end"):
@@ -1651,14 +2448,14 @@ class Editor:
         if not name:
             return False
         try:
-            Path(name).write_text(json.dumps({"version":1,"elements":self.scene,
-                                              "settings":self.settings()},indent=2),encoding="utf-8")
+            Path(name).write_text(json.dumps(self.project_document(),indent=2),encoding="utf-8")
         except OSError as err:
             messagebox.showerror("Save failed",str(err))
             return False
         self.path=Path(name)
         self.saved=copy.deepcopy(self.scene)
         self.saved_settings=self.settings()
+        self.clear_draft()
         self.status.set("Saved "+self.path.name)
         return True
 
@@ -1670,6 +2467,7 @@ class Editor:
 
     def close(self):
         if self.leave():
+            self.clear_draft()
             self.root.destroy()
 
     def open(self):
@@ -1678,14 +2476,27 @@ class Editor:
             return
         try:
             doc=json.loads(Path(name).read_text(encoding="utf-8"))
-            if doc["version"]!=1:
-                raise ValueError("Unsupported project version")
-            scene={uid:DEFAULTS[e["kind"]] | e for uid,e in doc["elements"].items()}
-            settings = self.validate_settings(doc.get("settings",{}))
-            tikz(scene,settings["page"])
+            scene, settings = self.decode_project(doc)
         except (OSError,ValueError,TypeError,KeyError,AttributeError,IndexError) as err:
             messagebox.showerror("Open failed",str(err))
             return
+        self.clear_draft()
+        self.install_project(scene, settings, Path(name))
+
+    def decode_project(self, doc):
+        if doc["version"] != 1:
+            raise ValueError("Unsupported project version")
+        scene = {uid: DEFAULTS[e["kind"]] | e for uid,e in doc["elements"].items()}
+        settings = self.validate_settings(doc.get("settings", {}))
+        for e in scene.values():
+            if "style" in e:
+                if e["kind"] != "node" or e["style"] not in settings["styles"]:
+                    raise ValueError("Unknown node style")
+                # The stored element includes its appearance and any individual resize.
+        tikz(scene, settings["page"])
+        return scene, settings
+
+    def install_project(self, scene, settings, path):
         self.scene=scene
         self.select(())
         self.drag=None
@@ -1693,7 +2504,7 @@ class Editor:
         self.load_settings(settings)
         self.saved_settings=self.settings()
         self.reset_view()
-        self.path=Path(name)
+        self.path=path
         self.saved=copy.deepcopy(scene)
         self.undo_stack.clear()
         self.redo_stack.clear()
@@ -1701,30 +2512,81 @@ class Editor:
         self.change_tool()
 
     def export(self):
-        code=tikz(self.scene,self.page)
-        win=tk.Toplevel(self.root)
-        win.title("Compiled TikZ")
-        bar=ttk.Frame(win,padding=6)
+        picture = tikz(self.scene, self.page)
+        win = tk.Toplevel(self.root)
+        win.title("Export TikZ")
+        bar = ttk.Frame(win, padding=6)
         bar.pack(fill="x")
+        make_figure = tk.BooleanVar(win)
+        centre = tk.BooleanVar(win, value=True)
+        raw_caption = tk.BooleanVar(win)
+        name = tk.StringVar(win)
+        caption = tk.StringVar(win)
+        placement = tk.StringVar(win, value="htbp")
+        options = ttk.Frame(win, padding=(8, 2, 8, 8))
+        options.columnconfigure(1, weight=1)
+        ttk.Label(options, text="Figure name (label)").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        name_field = ttk.Entry(options, textvariable=name)
+        name_field.grid(row=0, column=1, sticky="ew")
+        ttk.Label(options, text="Caption").grid(row=1, column=0, sticky="w")
+        ttk.Entry(options, textvariable=caption).grid(row=1, column=1, sticky="ew", pady=4)
+        ttk.Checkbutton(options, text="LaTeX caption", variable=raw_caption).grid(row=1, column=2)
+        ttk.Label(options, text="Placement").grid(row=2, column=0, sticky="w")
+        ttk.Combobox(options, textvariable=placement, values=("", "htbp", "!htbp", "ht", "t", "b", "p", "H"),
+                     state="readonly", width=10).grid(row=2, column=1, sticky="w")
+        ttk.Checkbutton(options, text="Centre figure", variable=centre).grid(row=2, column=2)
+
+        box = tk.Text(win, width=94, height=25, wrap="none", font=("Consolas", 10))
+        scroll = ttk.Scrollbar(win, orient="horizontal", command=box.xview)
+        scroll.pack(side="bottom", fill="x")
+        box.configure(xscrollcommand=scroll.set)
+        box.pack(fill="both", expand=True)
+        code = picture
+
+        def refresh(*_):
+            nonlocal code
+            try:
+                code = (figure_export(picture, name.get(), caption.get(), placement.get(), centre.get(),
+                                      raw_caption.get()) if make_figure.get() else picture)
+                preview = code
+            except ValueError as err:
+                code = None
+                preview = str(err)
+            for button in (copy_button, save_button):
+                button.configure(state="disabled" if code is None else "normal")
+            box.configure(state="normal")
+            box.delete("1.0", "end")
+            box.insert("1.0", preview)
+            box.configure(state="disabled")
+
+        def toggle():
+            if make_figure.get():
+                options.pack(before=box, fill="x")
+                name_field.focus_set()
+            else:
+                options.pack_forget()
+            refresh()
+
         def copy_code():
             win.clipboard_clear()
             win.clipboard_append(code)
+
         def save_code():
-            name=filedialog.asksaveasfilename(parent=win,defaultextension=".tex",filetypes=[("LaTeX","*.tex")])
-            if name:
+            path = filedialog.asksaveasfilename(parent=win, defaultextension=".tex", filetypes=[("LaTeX", "*.tex")])
+            if path:
                 try:
-                    Path(name).write_text(code,encoding="utf-8")
+                    Path(path).write_text(code, encoding="utf-8")
                 except OSError as err:
-                    messagebox.showerror("Export failed",str(err),parent=win)
-        ttk.Button(bar,text="Copy TikZ",command=copy_code).pack(side="left")
-        ttk.Button(bar,text="Save .tex",command=save_code).pack(side="left",padx=4)
-        box=tk.Text(win,width=94,height=25,wrap="none",font=("Consolas",10))
-        scroll=ttk.Scrollbar(win,orient="horizontal",command=box.xview)
-        scroll.pack(side="bottom",fill="x")
-        box.configure(xscrollcommand=scroll.set)
-        box.pack(fill="both",expand=True)
-        box.insert("1.0",code)
-        box.configure(state="disabled")
+                    messagebox.showerror("Export failed", str(err), parent=win)
+
+        copy_button = ttk.Button(bar, text="Copy TikZ", command=copy_code)
+        copy_button.pack(side="left")
+        save_button = ttk.Button(bar, text="Save .tex", command=save_code)
+        save_button.pack(side="left", padx=4)
+        ttk.Checkbutton(bar, text="Make figure", variable=make_figure, command=toggle).pack(side="left", padx=8)
+        for var in (name, caption, placement, centre, raw_caption):
+            var.trace_add("write", refresh)
+        refresh()
 
 
 if __name__=="__main__":
